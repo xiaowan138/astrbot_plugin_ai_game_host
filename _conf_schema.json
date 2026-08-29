@@ -1,0 +1,77 @@
+{
+  "use_llm": {
+    "description": "启用 AI 出题/判题",
+    "hint": "使用 AstrBot 面板中已启用的模型商担任主持人与裁判;关闭或调用失败时自动回退到内置离线题库",
+    "type": "bool",
+    "default": true
+  },
+  "host_style": {
+    "description": "主持人语气风格",
+    "hint": "追加到裁判/出题提示词末尾,例如: 幽默风趣 / 毒舌 / 温柔可爱",
+    "type": "string",
+    "default": "幽默风趣"
+  },
+  "allow_homophone": {
+    "description": "成语接龙允许同音字接龙",
+    "hint": "开启后首字同音即可接(需要 pypinyin 依赖,未安装时退回同字接龙)",
+    "type": "bool",
+    "default": true
+  },
+  "riddle_round_seconds": {
+    "description": "猜谜单题时限(秒)",
+    "hint": "超时自动公布答案,0 表示不限时",
+    "type": "int",
+    "default": 600
+  },
+  "chain_idle_seconds": {
+    "description": "游戏闲置自动结束(秒)",
+    "hint": "长时间无人参与时自动收摊并结算(猜谜单题超时另由「猜谜单题时限」控制),0 表示不自动结束",
+    "type": "int",
+    "default": 600
+  },
+  "bomb_range": {
+    "description": "数字炸弹范围(1-N)",
+    "hint": "主持人随机埋雷的范围上限",
+    "type": "int",
+    "default": 100
+  },
+  "auto_next_riddle": {
+    "description": "猜谜答对/超时后自动出下一题",
+    "hint": "关闭后答对一题即收摊,需再次 /game 猜谜 开新局",
+    "type": "bool",
+    "default": true
+  },
+  "max_hints": {
+    "description": "猜谜每题最大提示次数",
+    "hint": "超过次数后 /game 提示 将不再提供",
+    "type": "int",
+    "default": 3
+  },
+  "riddle_reply_on_wrong": {
+    "description": "猜谜答错时是否提示",
+    "hint": "开启后每次答错都回复(群里话多时可能刷屏);默认静默,仅答对或接近时出声",
+    "type": "bool",
+    "default": false
+  },
+  "points_riddle_correct": {
+    "description": "猜谜答对得分",
+    "type": "int",
+    "default": 10
+  },
+  "points_chain_step": {
+    "description": "接龙成功每步得分",
+    "type": "int",
+    "default": 2
+  },
+  "points_chain_win": {
+    "description": "接龙逼停主持人奖励",
+    "hint": "主持人接不上时,最后一位接龙者额外获得",
+    "type": "int",
+    "default": 5
+  },
+  "points_bomb_penalty": {
+    "description": "数字炸弹踩雷扣分",
+    "type": "int",
+    "default": 5
+  }
+}
