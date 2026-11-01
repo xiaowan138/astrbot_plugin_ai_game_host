@@ -2,7 +2,10 @@
 
 LLM 不可用时的降级数据源,同时也是 LLM 模式的校验兜底(成语四字表)。
 成语表只收录常见成语,规模有限;接龙判定优先走 LLM,此处仅作离线兜底。
+可通过数据目录下的 idioms.txt 追加自定义成语。
 """
+
+from pathlib import Path
 
 # 常用四字成语(空格分隔,加载时切分并去重)
 _IDIOMS_RAW = """
@@ -147,13 +150,32 @@ def pick_idiom_by_first(char: str, exclude: set[str] | None = None) -> str | Non
     return random.choice(pool) if pool else None
 
 
-def random_start_idiom() -> str:
-    """随机取一个首字可接的常用成语作为开局词。"""
+def random_start_idiom(exclude: set[str] | None = None) -> str | None:
+    """随机取一个首字可接的常用成语作为开局词,尽量避开已用词。"""
     import random
 
-    for _ in range(50):
-        w = random.choice(list(IDIOMS))
-        # 优先选离线词库里能接下去的,保证离线模式主持人也能应战
-        if IDIOMS_BY_FIRST.get(w[-1]):
-            return w
-    return w
+    exclude = exclude or set()
+    pool = [w for w in IDIOMS if w not in exclude]
+    if not pool:
+        return None
+    # 优先选离线词库里能接下去的,保证离线模式主持人也能应战
+    continuable = [w for w in pool if IDIOMS_BY_FIRST.get(w[-1])]
+    return random.choice(continuable or pool)
+
+
+def load_extra_idioms(path) -> int:
+    """从文本文件加载扩展成语(空格/换行分隔),返回新增数量。"""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return 0
+    added = 0
+    for word in text.split():
+        if len(word) != 4 or word in IDIOMS:
+            continue
+        if not all("\u4e00" <= ch <= "\u9fff" for ch in word):
+            continue
+        IDIOMS.add(word)
+        IDIOMS_BY_FIRST.setdefault(word[0], []).append(word)
+        added += 1
+    return added

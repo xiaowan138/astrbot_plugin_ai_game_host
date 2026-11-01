@@ -1,7 +1,7 @@
 name: astrbot_plugin_ai_game_host
 display_name: AI 游戏主持人
-desc: AI 担任游戏主持人,内置成语接龙/猜谜/数字炸弹三个小游戏,自动出题判题计分,支持会话积分排行;未配置模型商时自动降级为离线题库模式
+desc: AI 担任游戏主持人,内置成语接龙/猜谜/数字炸弹三个小游戏,自动出题判题计分,支持会话积分排行、周榜、总榜与会话开关;未配置模型商时自动降级为离线题库模式
 short_desc: [开发中] AI 主持的成语接龙/猜谜/数字炸弹小游戏
-version: v0.1.0
+version: v0.2.0
 author: xiaowan138
 repo: https://github.com/xiaowan138/astrbot_plugin_ai_game_host

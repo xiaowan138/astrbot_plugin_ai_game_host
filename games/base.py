@@ -47,6 +47,8 @@ class BaseGame:
         self._ended = False
         # 最后一次有效活动时间,空闲超时由管理器统一检查
         self.last_active = time.time()
+        # 每位玩家最近一次 LLM 判题时间,用于冷却
+        self._last_llm_call: dict[str, float] = {}
 
     # ---- 配置快捷方式 ----
     def cfg(self, key: str, default=None):
@@ -65,9 +67,56 @@ class BaseGame:
         return sender_name or f"用户{sender_id[-4:]}"
 
     def _award(self, sender_id: str, sender_name: str, delta: int,
-               counter_key: str | None = None) -> int:
+               counter_key: str | None = None) -> tuple[int, int]:
+        """加减分并计数,返回 (本次增量, 变动后总分)。"""
         counters = {counter_key: 1} if counter_key else {}
-        return self.storage.add_points(self.umo, sender_id, sender_name, delta, **counters)
+        total = self.storage.add_points(
+            self.umo, sender_id, sender_name, delta, **counters
+        )
+        return delta, total
+
+    def _allow_llm(self, sender_id: str) -> bool:
+        """同一玩家的 LLM 判题冷却,避免刷屏烧模型额度。"""
+        try:
+            seconds = float(self.cfg("guess_cooldown_seconds", 2) or 0)
+        except (TypeError, ValueError):
+            seconds = 2.0
+        if seconds <= 0:
+            return True
+        now = time.time()
+        last = self._last_llm_call.get(sender_id, 0.0)
+        if now - last < seconds:
+            return False
+        self._last_llm_call[sender_id] = now
+        return True
+
+    def _charge_hint(self, sender_id: str, sender_name: str) -> str:
+        """提示消耗积分,返回用于拼接的提示文案。"""
+        try:
+            cost = int(self.cfg("points_hint_cost", 2) or 0)
+        except (TypeError, ValueError):
+            cost = 0
+        if cost <= 0:
+            return ""
+        before = self.storage.get_points(self.umo, sender_id)
+        after = self.storage.add_points(self.umo, sender_id, sender_name, -cost)
+        actual = max(0, before - after)
+        if actual <= 0:
+            return "(积分不足,这次免费)"
+        return f"(-{actual} 分)"
+
+    async def _notify_thinking(self) -> None:
+        """可选的“主持人思考中”占位提示。"""
+        if not self.cfg("thinking_notice", False):
+            return
+        try:
+            from astrbot.api.event import MessageChain
+
+            await self.llm.context.send_message(
+                self.umo, MessageChain().message("🤔 主持人思考中…")
+            )
+        except Exception:
+            pass
 
     # ---- 子类接口 ----
     async def start(self, arg: str) -> list[str]:
@@ -96,6 +145,10 @@ class BaseGame:
     def finished(self) -> bool:
         """True 表示游戏已自然结束,管理器应将其移除。"""
         return self._ended
+
+    def close(self) -> None:
+        """游戏被移除时释放后台任务,默认无需处理。"""
+        return None
 
     async def check_timeout(self, now: float) -> list[str]:
         """空闲/单题超时检查,返回需要推送的消息;默认按空闲超时收摊。"""

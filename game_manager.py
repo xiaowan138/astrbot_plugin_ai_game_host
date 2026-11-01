@@ -56,11 +56,20 @@ class GameManager:
         game = self.games.pop(umo, None)
         if game is None:
             return ["当前没有进行中的游戏哦~"]
+        game.close()
         return [f"🛑 「{game.type_name}」已结束。", game.summary()]
 
     def drop(self, umo: str):
         """游戏自然结束后由管理器移除(不产生消息)。"""
-        self.games.pop(umo, None)
+        game = self.games.pop(umo, None)
+        if game is not None:
+            game.close()
+
+    def close_all(self):
+        """插件卸载时释放所有游戏的后台任务。"""
+        for game in list(self.games.values()):
+            game.close()
+        self.games.clear()
 
     async def route_text(self, umo: str, text: str,
                          sender_id: str, sender_name: str) -> tuple[bool, list[str]]:

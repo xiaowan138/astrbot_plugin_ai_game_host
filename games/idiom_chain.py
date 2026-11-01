@@ -97,17 +97,24 @@ class IdiomChain(BaseGame):
 
         self.busy = True
         try:
-            is_idiom, reason = await self._check_idiom(word)
+            is_idiom, reason = await self._check_idiom(word, sender_id)
         finally:
             self.busy = False
+        if is_idiom is None:
+            # LLM 判题冷却中,静默忽略,避免刷屏与误放行
+            return []
         if not is_idiom:
             return [f"“{word}”好像不是成语{reason}。再想想~"]
 
-        points = self._award(sender_id, sender_name, int(self.cfg(_SCORE_STEP, 2)), "chains")
+        delta, _total = self._award(
+            sender_id, sender_name, int(self.cfg(_SCORE_STEP, 2)), "chains"
+        )
         self.chain_len += 1
         record = self.player_steps.setdefault(sender_id, [sender_name, 0])
         record[1] += 1
-        lines = [f"✅ 「{word}」接得漂亮!{self._fmt(sender_name, sender_id)} +{points} 分"]
+        lines = [
+            f"✅ 「{word}」接得漂亮!{self._fmt(sender_name, sender_id)} +{delta} 分{reason}"
+        ]
 
         # 主持人应战
         self.busy = True
@@ -124,9 +131,19 @@ class IdiomChain(BaseGame):
 
     def _bot_surrender(self, sender_id: str, sender_name: str) -> str:
         """主持人接不上:发奖励并自动开新局。"""
-        bonus = int(self.cfg(_SCORE_WIN, 5))
-        total = self._award(sender_id, sender_name, bonus, "chain_wins")
-        new_start = game_data.random_start_idiom()
+        bonus, total = self._award(
+            sender_id, sender_name, int(self.cfg(_SCORE_WIN, 5)), "chain_wins"
+        )
+        new_start = (
+            game_data.random_start_idiom(self.used)
+            or game_data.random_start_idiom()
+        )
+        if not new_start:
+            return (
+                f"😮 你们太强了,我接不上啦!{self._fmt(sender_name, sender_id)} "
+                f"奖励 +{bonus} 分,当前累计 {total} 分!\n"
+                "题库词汇已用尽,发送 /game 接龙 开新局~"
+            )
         self._set_current(new_start)
         self.chain_len = 0
         self.player_steps.clear()
@@ -147,12 +164,16 @@ class IdiomChain(BaseGame):
             return False
         return py[0] == py[1]
 
-    async def _check_idiom(self, word: str) -> tuple[bool, str]:
-        """离线词库命中直接放行;否则交给 LLM 裁判。"""
+    async def _check_idiom(self, word: str, sender_id: str) -> tuple[bool | None, str]:
+        """离线词库命中直接放行;否则交给 LLM 裁判。None 表示冷却中应忽略。"""
         if word in game_data.IDIOMS:
             return True, ""
-        if self.cfg("use_llm", True) and self.llm.available():
+        if self.cfg("use_llm", True) and await self.llm.available(self.umo):
+            if not self._allow_llm(sender_id):
+                return None, ""
+            await self._notify_thinking()
             data = await self.llm.chat_json(
+                self.umo,
                 JUDGE_SYSTEM,
                 f"判断「{word}」是否为规范的四字成语。",
                 temperature=0.1,
@@ -160,14 +181,14 @@ class IdiomChain(BaseGame):
             if data is not None:
                 ok = bool(data.get("is_idiom"))
                 reason = str(data.get("reason", "")).strip()
-                return ok, (f"({reason})" if reason and not ok else "")
+                return ok, (f"({reason})" if reason else "")
         # 离线且词库未收录:放行并注明未验证,避免误伤生僻成语
         return True, "(离线模式未验证)"
 
     async def _pick_idiom(self, required_char: str | None,
                           exclude: set[str] | None = None) -> str | None:
         """让 LLM/词库给一个以 required_char 开头的成语;None 表示开局随机。"""
-        if self.cfg("use_llm", True) and self.llm.available():
+        if self.cfg("use_llm", True) and await self.llm.available(self.umo):
             if required_char:
                 user = (
                     f"请给出一个以「{required_char}」开头的常用四字成语,"
@@ -175,7 +196,9 @@ class IdiomChain(BaseGame):
                 )
             else:
                 user = "请给出一个适合开局接龙的常用四字成语,尾字要容易被接上。"
-            data = await self.llm.chat_json(CONTINUE_SYSTEM, user, temperature=0.9)
+            data = await self.llm.chat_json(
+                self.umo, CONTINUE_SYSTEM, user, temperature=0.9
+            )
             if data:
                 idiom = normalize_text(str(data.get("idiom", "")))
                 if len(idiom) == 4 and is_pure_cjk(idiom) and idiom not in self.used:
@@ -184,7 +207,7 @@ class IdiomChain(BaseGame):
         # 离线/LLM失败兜底
         if required_char:
             return game_data.pick_idiom_by_first(required_char, exclude or self.used)
-        return game_data.random_start_idiom()
+        return game_data.random_start_idiom(exclude or self.used)
 
     # ---- 指令 ----
     async def hint(self, sender_id: str, sender_name: str) -> list[str]:
@@ -197,7 +220,10 @@ class IdiomChain(BaseGame):
         finally:
             self.busy = False
         if suggest:
-            return [f"💡 小声提示:可以用「{suggest}」……不过我只提示,不代打哦~"]
+            cost = self._charge_hint(sender_id, sender_name)
+            return [
+                f"💡 小声提示:可以用「{suggest}」……不过我只提示,不代打哦~{cost}"
+            ]
         return [f"💡 我也想不到「{self.current[-1]}」开头的了,你们赢了!"]
 
     async def skip(self, sender_id: str, sender_name: str) -> list[str]:

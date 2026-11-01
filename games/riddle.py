@@ -3,12 +3,14 @@
 流程:
 - /game 猜谜 开局出题,玩家直接在群里发答案
 - 答对得分(可选自动进入下一题),答错默认静默不打扰群聊,接近答案时主持人会提醒
-- /game 提示 获取提示(限次),/game 答案 认输看答案,/game 下一题 跳到新题
-- 单题超时自动公布答案并暂停,空闲太久自动收摊
+- /game 提示 获取提示(限次,可配置扣分),/game 答案 认输看答案,/game 下一题 跳到新题
+- 单题超时自动公布答案(可选自动续题),空闲太久自动收摊
 """
 
+import asyncio
 import time
 
+from astrbot.api import logger
 
 from .. import game_data
 from .base import BaseGame, normalize_text
@@ -41,35 +43,74 @@ class Riddle(BaseGame):
         self.deadline_ts = 0.0
         self.solved_count = 0
         self._recent_answers: list[str] = []
+        self._llm_judges = 0
+        self._wrong_cache: set[str] = set()
+        self._prefetched: dict | None = None
+        self._prefetch_task: asyncio.Task | None = None
 
     @property
     def idle_timeout(self) -> float:
         return float(self.cfg("chain_idle_seconds", 600) or 0)
 
+    def _round_seconds(self) -> float:
+        """单题时限,0 表示不限时。"""
+        try:
+            return float(self.cfg("riddle_round_seconds", 600) or 0)
+        except (TypeError, ValueError):
+            return 600.0
+
+    def _auto_next(self) -> bool:
+        return bool(self.cfg("auto_next_riddle", True))
+
+    def _remember_answer(self, answer: str):
+        self._recent_answers.append(answer)
+        del self._recent_answers[:-20]
+
     # ---- 出题 ----
     async def _new_riddle(self) -> list[str]:
         riddle = None
-        if self.cfg("use_llm", True) and self.llm.available():
+        if self._prefetched is not None:
+            riddle = self._prefetched
+            self._prefetched = None
+        if (
+            riddle is None
+            and self.cfg("use_llm", True)
+            and await self.llm.available(self.umo)
+        ):
             riddle = await self._llm_riddle()
         if riddle is None:
             riddle = game_data.random_riddle()
         self.riddle = riddle
         self.state = _STATE_PLAYING
         self.hints_used = 0
-        self.deadline_ts = time.time() + float(self.cfg("riddle_round_seconds", 600) or 0)
+        self._llm_judges = 0
+        self._wrong_cache.clear()
+        limit = self._round_seconds()
+        self.deadline_ts = time.time() + limit if limit > 0 else 0.0
         self.touch()
+        self._schedule_prefetch()
         lines = [f"🧩 新谜题({riddle['type']}):{riddle['q']}"]
-        limit = self.cfg("riddle_round_seconds", 600)
-        if limit:
-            lines.append(f"直接在群里发答案抢答!时限 {int(limit)//60} 分钟,发送 /game 提示 可要提示。")
+        if limit > 0:
+            minutes = int(limit) // 60
+            seconds = int(limit) % 60
+            budget = f"{minutes} 分 {seconds} 秒" if minutes else f"{seconds} 秒"
+            lines.append(
+                f"直接在群里发答案抢答!时限 {budget},发送 /game 提示 可要提示。"
+            )
         else:
-            lines.append("直接在群里发答案抢答!发送 /game 提示 可要提示。")
+            lines.append("直接在群里发答案抢答!不限时,发送 /game 提示 可要提示。")
         return lines
 
     async def _llm_riddle(self) -> dict | None:
-        recent = "、".join(self._recent_answers[-10:]) or "无"
+        recent_answers = list(self._recent_answers[-10:])
+        if self.riddle:
+            recent_answers.append(self.riddle["a"])
+        recent = "、".join(recent_answers) or "无"
         data = await self.llm.chat_json(
-            GEN_SYSTEM, f"出一道新谜题,不要与这些谜底重复: {recent}", temperature=1.0,
+            self.umo,
+            GEN_SYSTEM,
+            f"出一道新谜题,不要与这些谜底重复: {recent}",
+            temperature=1.0,
         )
         if not data:
             return None
@@ -83,6 +124,38 @@ class Riddle(BaseGame):
             "a": a,
             "hint": str(data.get("hint", "")).strip(),
         }
+
+    def _schedule_prefetch(self):
+        """后台预生成下一题,减少玩家等待。"""
+        if not self.cfg("use_llm", True):
+            return
+        if self._prefetched is not None:
+            return
+        if self._prefetch_task is not None and not self._prefetch_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._prefetch_task = loop.create_task(self._prefetch())
+
+    async def _prefetch(self):
+        try:
+            if self.finished():
+                return
+            if not await self.llm.available(self.umo):
+                return
+            riddle = await self._llm_riddle()
+            if riddle and not self.finished():
+                self._prefetched = riddle
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.debug(f"[ai_game_host] 预生成谜题失败: {e}")
+
+    def close(self):
+        if self._prefetch_task is not None and not self._prefetch_task.done():
+            self._prefetch_task.cancel()
 
     async def start(self, arg: str) -> list[str]:
         lines = ["🎮 猜谜游戏开始!我来出题,答案直接打在群里~"]
@@ -103,48 +176,75 @@ class Riddle(BaseGame):
         self.touch()
         return await self._judge(guess, sender_id, sender_name)
 
-    async def _judge(self, guess: str, sender_id: str, sender_name: str) -> list[str]:
+    async def _judge(self, guess: str, sender_id: str,
+                     sender_name: str) -> list[str]:
         answer = normalize_text(self.riddle["a"])
-        # 先做本地精确/包含匹配,命中即无需调用 LLM
-        correct = guess == answer or (
-            len(answer) >= 2 and len(guess) >= 2
-            and (guess in answer or answer in guess)
-        )
+        # 本地精确/近似匹配,避免每条消息都调用模型
+        correct = guess == answer
+        if not correct and len(answer) >= 2 and len(guess) >= 2:
+            if len(guess) <= len(answer) + 2 and (
+                guess in answer or answer in guess
+            ):
+                correct = True
+
         close = False
         reply = ""
-        if not correct and self.cfg("use_llm", True) and self.llm.available():
-            self.busy = True
-            try:
-                data = await self.llm.chat_json(
-                    JUDGE_SYSTEM,
-                    f"谜面: {self.riddle['q']}\n标准答案: {self.riddle['a']}\n"
-                    f"用户回答: {guess}",
-                    temperature=0.1,
-                )
-            finally:
-                self.busy = False
-            if data is not None:
-                correct = bool(data.get("correct"))
-                close = bool(data.get("close")) and not correct
-                reply = str(data.get("reply", "")).strip()
+        if not correct:
+            if guess in self._wrong_cache:
+                return self._wrong_reply(sender_id, sender_name)
+            if (
+                self.cfg("use_llm", True)
+                and await self.llm.available(self.umo)
+                and self._allow_llm(sender_id)
+            ):
+                try:
+                    budget = int(self.cfg("max_llm_judges_per_riddle", 10) or 0)
+                except (TypeError, ValueError):
+                    budget = 10
+                if budget > 0 and self._llm_judges >= budget:
+                    return self._wrong_reply(sender_id, sender_name)
+                self._llm_judges += 1
+                self.busy = True
+                try:
+                    await self._notify_thinking()
+                    data = await self.llm.chat_json(
+                        self.umo,
+                        JUDGE_SYSTEM,
+                        f"谜面: {self.riddle['q']}\n标准答案: {self.riddle['a']}\n"
+                        f"用户回答: {guess}",
+                        temperature=0.1,
+                    )
+                finally:
+                    self.busy = False
+                if data is not None:
+                    correct = bool(data.get("correct"))
+                    close = bool(data.get("close")) and not correct
+                    reply = str(data.get("reply", "")).strip()
+                    if not correct and not close:
+                        self._wrong_cache.add(guess)
 
         if not correct and not close:
-            if self.cfg("riddle_reply_on_wrong", False):
-                return [f"❌ {self._fmt(sender_name, sender_id)} 答错了,再想想~"]
-            return []
+            return self._wrong_reply(sender_id, sender_name)
 
         if correct:
-            points = self._award(sender_id, sender_name,
-                                 int(self.cfg("points_riddle_correct", 10)), "riddles")
+            delta, _total = self._award(
+                sender_id,
+                sender_name,
+                int(self.cfg("points_riddle_correct", 10)),
+                "riddles",
+            )
             self.solved_count += 1
-            self._recent_answers.append(self.riddle["a"])
-            lines = [f"🎉 恭喜 {self._fmt(sender_name, sender_id)} 答对了!"
-                     f"答案就是「{self.riddle['a']}」,+{points} 分"]
+            answer = self.riddle["a"]
+            self._remember_answer(answer)
+            lines = [
+                f"🎉 恭喜 {self._fmt(sender_name, sender_id)} 答对了!"
+                f"答案就是「{answer}」,+{delta} 分"
+            ]
             if reply:
                 lines[0] += f"\n主持人: {reply}"
             self.riddle = None
             self.state = _STATE_PAUSED
-            if self.cfg("auto_next_riddle", True):
+            if self._auto_next():
                 self.busy = True
                 try:
                     lines += ["— 揭晓下一题 —"] + await self._new_riddle()
@@ -160,19 +260,33 @@ class Riddle(BaseGame):
             close_line += f"\n主持人: {reply}"
         return [close_line]
 
+    def _wrong_reply(self, sender_id: str, sender_name: str) -> list[str]:
+        if self.cfg("riddle_reply_on_wrong", False):
+            return [f"❌ {self._fmt(sender_name, sender_id)} 答错了,再想想~"]
+        return []
+
     # ---- 指令 ----
     async def hint(self, sender_id: str, sender_name: str) -> list[str]:
         if self.riddle is None:
             return ["当前没有进行中的谜题,发送 /game 下一题 出题~"]
         self.touch()
-        if self.hints_used >= int(self.cfg("max_hints", 3)):
+        try:
+            max_hints = int(self.cfg("max_hints", 3) or 0)
+        except (TypeError, ValueError):
+            max_hints = 3
+        if max_hints > 0 and self.hints_used >= max_hints:
             return [f"提示次数用完啦(共 {self.hints_used} 次),努力想想吧~"]
-        max_hints = int(self.cfg("max_hints", 3))
         hint_text = self.riddle.get("hint", "")
-        if not hint_text and self.cfg("use_llm", True) and self.llm.available():
+        if (
+            not hint_text
+            and self.cfg("use_llm", True)
+            and await self.llm.available(self.umo)
+        ):
             self.busy = True
             try:
+                await self._notify_thinking()
                 data = await self.llm.chat_json(
+                    self.umo,
                     "你是猜谜主持人。给一句提示,不能直接说出谜底。只输出 JSON: {\"hint\": \"...\"}",
                     f"谜面: {self.riddle['q']}\n谜底: {self.riddle['a']}",
                     temperature=0.8,
@@ -183,13 +297,15 @@ class Riddle(BaseGame):
         if not hint_text:
             hint_text = "主持人也没想出更好的提示,加油!"
         self.hints_used += 1
-        return [f"💡 提示 {self.hints_used}/{max_hints}:{hint_text}"]
+        cost = self._charge_hint(sender_id, sender_name)
+        limit_text = f"/{max_hints}" if max_hints > 0 else ""
+        return [f"💡 提示 {self.hints_used}{limit_text}:{hint_text}{cost}"]
 
     async def reveal(self, sender_id: str, sender_name: str) -> list[str]:
         if self.riddle is None:
             return ["当前没有进行中的谜题哦~"]
         answer = self.riddle["a"]
-        self._recent_answers.append(answer)
+        self._remember_answer(answer)
         self.riddle = None
         self.state = _STATE_PAUSED
         self.touch()
@@ -199,7 +315,7 @@ class Riddle(BaseGame):
         """下一题:旧题未答出则顺带公布答案。"""
         lines = []
         if self.riddle is not None:
-            self._recent_answers.append(self.riddle["a"])
+            self._remember_answer(self.riddle["a"])
             lines.append(f"📢 上一题答案是「{self.riddle['a']}」,跳过~")
         self.busy = True
         try:
@@ -212,25 +328,43 @@ class Riddle(BaseGame):
         if self.riddle is None:
             return f"🧩 猜谜进行中(等待出题),已答对 {self.solved_count} 题。"
         remain = ""
-        if self.deadline_ts:
+        if self.deadline_ts > 0:
             sec = int(self.deadline_ts - time.time())
-            remain = f" | 剩余 {max(sec, 0)//60} 分 {max(sec, 0)%60} 秒" if sec > 0 else " | 即将超时"
-        return (f"🧩 猜谜进行中({self.riddle['type']})\n"
-                f"当前谜面:{self.riddle['q']}\n"
-                f"已用提示:{self.hints_used} | 已答对:{self.solved_count} 题{remain}")
+            if sec > 0:
+                remain = f" | 剩余 {sec // 60} 分 {sec % 60} 秒"
+            else:
+                remain = " | 即将超时"
+        return (
+            f"🧩 猜谜进行中({self.riddle['type']})\n"
+            f"当前谜面:{self.riddle['q']}\n"
+            f"已用提示:{self.hints_used} | 已答对:{self.solved_count} 题{remain}"
+        )
 
     def summary(self) -> str:
         return f"猜谜共答对 {self.solved_count} 题,积分已记录,发送 /game 排行 查看。"
 
     async def check_timeout(self, now: float) -> list[str]:
-        # 单题超时:公布答案并暂停
-        if (self.state == _STATE_PLAYING and self.riddle is not None
-                and self.deadline_ts and now >= self.deadline_ts):
+        # 单题超时:公布答案,按配置自动续题
+        if (
+            self.state == _STATE_PLAYING
+            and self.riddle is not None
+            and self.deadline_ts > 0
+            and now >= self.deadline_ts
+        ):
             answer = self.riddle["a"]
-            self._recent_answers.append(answer)
+            self._remember_answer(answer)
             self.riddle = None
             self.state = _STATE_PAUSED
             self.touch()
-            return [f"⏰ 时间到!这题的答案是「{answer}」。\n发送 /game 下一题 继续。"]
+            lines = [f"⏰ 时间到!这题的答案是「{answer}」。"]
+            if self._auto_next():
+                self.busy = True
+                try:
+                    lines += ["— 揭晓下一题 —"] + await self._new_riddle()
+                finally:
+                    self.busy = False
+            else:
+                lines.append("发送 /game 下一题 继续。")
+            return lines
         # 整体空闲超时:收摊(由基类处理并标记结束)
         return await super().check_timeout(now)

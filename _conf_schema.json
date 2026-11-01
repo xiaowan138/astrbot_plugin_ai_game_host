@@ -5,6 +5,24 @@
     "type": "bool",
     "default": true
   },
+  "llm_timeout_seconds": {
+    "description": "LLM 调用超时(秒)",
+    "hint": "超时后自动回退离线题库,避免模型商无响应时整局游戏卡住",
+    "type": "int",
+    "default": 15
+  },
+  "llm_max_retries": {
+    "description": "LLM 失败重试次数",
+    "hint": "0 表示不重试;重试会额外等待,建议保持 0~1",
+    "type": "int",
+    "default": 1
+  },
+  "thinking_notice": {
+    "description": "判题前发送“思考中”提示",
+    "hint": "模型响应慢时给玩家反馈,会增加一条消息,默认关闭",
+    "type": "bool",
+    "default": false
+  },
   "host_style": {
     "description": "主持人语气风格",
     "hint": "追加到裁判/出题提示词末尾,例如: 幽默风趣 / 毒舌 / 温柔可爱",
@@ -23,27 +41,45 @@
     "type": "int",
     "default": 600
   },
+  "max_llm_judges_per_riddle": {
+    "description": "每题最多 LLM 判题次数",
+    "hint": "超出后按答错处理,用于控制模型成本;0 表示不限",
+    "type": "int",
+    "default": 10
+  },
+  "guess_cooldown_seconds": {
+    "description": "玩家 LLM 判题冷却(秒)",
+    "hint": "同一玩家短时间内重复触发模型判题的间隔,0 表示关闭",
+    "type": "int",
+    "default": 2
+  },
   "chain_idle_seconds": {
     "description": "游戏闲置自动结束(秒)",
-    "hint": "长时间无人参与时自动收摊并结算(猜谜单题超时另由「猜谜单题时限」控制),0 表示不自动结束",
+    "hint": "长时间无人参与时自动收摊并结算,0 表示不自动结束",
     "type": "int",
     "default": 600
   },
   "bomb_range": {
     "description": "数字炸弹范围(1-N)",
-    "hint": "主持人随机埋雷的范围上限",
+    "hint": "主持人随机埋雷的范围上限,至少为 2",
     "type": "int",
     "default": 100
   },
+  "auto_next_bomb": {
+    "description": "数字炸弹爆炸后自动开新局",
+    "hint": "关闭后踩雷即结束,需再次发送 /game 炸弹",
+    "type": "bool",
+    "default": true
+  },
   "auto_next_riddle": {
     "description": "猜谜答对/超时后自动出下一题",
-    "hint": "关闭后答对一题即收摊,需再次 /game 猜谜 开新局",
+    "hint": "关闭后答对或超时会暂停,需发送 /game 下一题 继续",
     "type": "bool",
     "default": true
   },
   "max_hints": {
     "description": "猜谜每题最大提示次数",
-    "hint": "超过次数后 /game 提示 将不再提供",
+    "hint": "超过次数后 /game 提示 将不再提供;0 表示不限",
     "type": "int",
     "default": 3
   },
@@ -52,6 +88,12 @@
     "hint": "开启后每次答错都回复(群里话多时可能刷屏);默认静默,仅答对或接近时出声",
     "type": "bool",
     "default": false
+  },
+  "points_hint_cost": {
+    "description": "每次提示消耗积分",
+    "hint": "所有游戏的提示都适用;积分不足时免费;0 表示不扣分",
+    "type": "int",
+    "default": 2
   },
   "points_riddle_correct": {
     "description": "猜谜答对得分",

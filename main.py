@@ -5,13 +5,14 @@
 - 猜谜:自动出题、语义判题、限时抢答、提示救援
 - 数字炸弹:不依赖 LLM 的经典猜数游戏
 
-所有游戏按会话隔离,支持跨局积分排行;LLM 不可用时自动降级为离线题库。
+所有游戏按会话隔离,支持跨局积分排行、周榜与总榜;LLM 不可用时自动降级为离线题库。
+管理员可按会话关闭/开启游戏。
 
 指令:
 - /game 接龙 [开局成语]   开始成语接龙
 - /game 猜谜              开始猜谜
 - /game 炸弹 [范围]       开始数字炸弹
-- /game 提示/答案/下一题/跳过/状态/停/排行/重置
+- /game 提示/答案/下一题/跳过/状态/统计/排行/周榜/总榜/开启/关闭/重置/停
 - 快捷指令: /接龙 /猜谜 /炸弹
 游戏进行中,群里直接发送对应内容(成语/答案/数字)即可参与。
 """
@@ -22,6 +23,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
+from . import game_data
 from .game_manager import GAME_TYPES, GameManager
 from .llm import LLMClient
 from .storage import Storage
@@ -30,11 +32,15 @@ HELP_TEXT = """🎮 AI 游戏主持人 指令:
 /game 接龙 [开局成语] - 成语接龙,接不上主持人的尾巴试试
 /game 猜谜 - 主持人出题,群里直接抢答
 /game 炸弹 [范围] - 数字炸弹,猜中雷的爆炸
-/game 提示 - 要个提示
+/game 提示 - 要个提示(可能扣分)
 /game 答案 - 认输看答案
 /game 下一题 - 跳过当前题/换开局
 /game 状态 - 查看当前游戏进度
+/game 统计 - 查看自己的战绩与称号
 /game 排行 - 本会话积分排行
+/game 周榜 - 本会话本周排行
+/game 总榜 - 所有会话总排行
+/game 开启 / 关闭 - 管理员开关本会话游戏
 /game 重置 - 清空本会话积分(管理员)
 /game 停 - 结束当前游戏
 游戏进行中,直接在群里发送成语/答案/数字即可参与!"""
@@ -47,9 +53,14 @@ _ANSWER_KEYS = {"答案", "answer"}
 _NEXT_KEYS = {"下一题", "next", "跳过", "skip"}
 _STATUS_KEYS = {"状态", "status"}
 _TOP_KEYS = {"排行", "排名", "top", "rank", "积分"}
+_WEEK_KEYS = {"周榜", "周排名", "weekly"}
+_GLOBAL_KEYS = {"总榜", "总排行", "全服", "global"}
+_STAT_KEYS = {"统计", "战绩", "stats", "me", "我的"}
+_ON_KEYS = {"开启", "启用", "on", "open"}
+_OFF_KEYS = {"关闭", "停用", "off", "close"}
 _RESET_KEYS = {"重置", "reset"}
 _HELP_KEYS = {"", "help", "h", "帮助"}
-# 疑似指令的消息前缀,不作为游戏输入处理
+# 疑似指令的消息前缀,不作为游戏输入处理(非唤醒前缀的部分)
 _CMD_PREFIXES = ("/", "／", "#", "!", "！", "\\", "$")
 
 
@@ -57,15 +68,19 @@ _CMD_PREFIXES = ("/", "／", "#", "!", "！", "\\", "$")
     "astrbot_plugin_ai_game_host",
     "xiaowan138",
     "AI 游戏主持人:成语接龙/猜谜/数字炸弹,LLM 出题判题计分,离线题库兜底",
-    "v0.1.0",
+    "v0.2.0",
     "https://github.com/xiaowan138/astrbot_plugin_ai_game_host",
 )
 class AIGameHostPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
-        self.llm = LLMClient(context)
-        self.storage = Storage(StarTools.get_data_dir("astrbot_plugin_ai_game_host"))
+        self.llm = LLMClient(context, config)
+        data_dir = StarTools.get_data_dir("astrbot_plugin_ai_game_host")
+        extra = game_data.load_extra_idioms(data_dir / "idioms.txt")
+        if extra:
+            logger.info(f"[ai_game_host] 已加载 {extra} 条扩展成语")
+        self.storage = Storage(data_dir)
         self.manager = GameManager(config, self.storage, self.llm)
         self._loop_task: asyncio.Task | None = None
         # 热重载时 __init__ 运行于已启动的事件循环,直接拉起后台任务;
@@ -83,6 +98,7 @@ class AIGameHostPlugin(Star):
                 await self._loop_task
             except asyncio.CancelledError:
                 pass
+        self.manager.close_all()
         self.storage.save()
 
     @filter.on_astrbot_loaded()
@@ -102,11 +118,16 @@ class AIGameHostPlugin(Star):
             try:
                 await asyncio.sleep(20)
                 for umo, msgs in await self.manager.check_timeouts():
-                    for text in msgs:
-                        try:
-                            await self.context.send_message(umo, MessageChain().message(text))
-                        except Exception as e:
-                            logger.warning(f"[ai_game_host] 超时消息推送到 {umo} 失败: {e}")
+                    if not msgs:
+                        continue
+                    try:
+                        await self.context.send_message(
+                            umo, MessageChain().message("\n".join(msgs))
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            f"[ai_game_host] 超时消息推送到 {umo} 失败: {e}"
+                        )
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -154,6 +175,12 @@ class AIGameHostPlugin(Star):
         if sub_l in _HELP_KEYS:
             yield event.plain_result(HELP_TEXT)
             return
+        if sub_l in _ON_KEYS:
+            yield event.plain_result(self._cmd_toggle(event, umo, True))
+            return
+        if sub_l in _OFF_KEYS:
+            yield event.plain_result(self._cmd_toggle(event, umo, False))
+            return
         if sub_l in _START_KEYS:
             async for r in self._start(event, sub, arg):
                 yield r
@@ -167,11 +194,21 @@ class AIGameHostPlugin(Star):
         if sub_l in _TOP_KEYS:
             yield event.plain_result(self._fmt_top(umo))
             return
+        if sub_l in _WEEK_KEYS:
+            yield event.plain_result(self._fmt_top(umo, "week"))
+            return
+        if sub_l in _GLOBAL_KEYS:
+            yield event.plain_result(self._fmt_top(umo, "global"))
+            return
+        if sub_l in _STAT_KEYS:
+            yield event.plain_result(self._fmt_stat(event, umo))
+            return
         if sub_l in _RESET_KEYS:
             yield event.plain_result(self._cmd_reset(event, umo))
             return
-        if sub_l not in (_HINT_KEYS | _ANSWER_KEYS | _NEXT_KEYS
-                         | _STATUS_KEYS):
+        if sub_l not in (
+            _HINT_KEYS | _ANSWER_KEYS | _NEXT_KEYS | _STATUS_KEYS
+        ):
             yield event.plain_result(
                 f"不认识的子指令「{sub}」,发送 /game help 查看玩法~"
             )
@@ -205,36 +242,106 @@ class AIGameHostPlugin(Star):
 
     async def _start(self, event: AstrMessageEvent, game_key: str, arg: str):
         umo = event.unified_msg_origin
-        ok, msgs = await self.manager.start(umo, game_key.strip().lower(), arg)
-        for i, msg in enumerate(msgs):
-            # 首条消息前附加离线模式提醒
-            if i == 0 and ok and self.config.get("use_llm", True) and not self.llm.available():
-                msg = "⚠️ 未检测到可用模型商,已进入离线题库模式(判词与出题能力有限)\n" + msg
-            yield event.plain_result(msg)
+        key = game_key.strip().lower()
+        if not self.storage.is_session_enabled(umo):
+            yield event.plain_result(
+                "本会话游戏已关闭,发送 /game 开启 可恢复。"
+            )
+            return
+        self.llm.clear_error()
+        ok, msgs = await self.manager.start(umo, key, arg)
+        notice = ""
+        # 只有接龙/猜谜依赖模型,数字炸弹不需要离线提醒
+        if ok and key not in ("炸弹", "bomb") and self.config.get("use_llm", True):
+            if not await self.llm.available(umo):
+                notice = (
+                    "⚠️ 未检测到可用模型商,已进入离线题库模式"
+                    "(判词与出题能力有限)\n"
+                )
+            elif self.llm.last_error:
+                error = str(self.llm.last_error)[:60]
+                notice = f"⚠️ 模型调用失败({error}),已回退离线题库\n"
+        yield event.plain_result(notice + "\n".join(msgs))
+
+    def _cmd_toggle(self, event: AstrMessageEvent, umo: str, enabled: bool) -> str:
+        if not self._is_admin(event):
+            return "仅管理员可以开关本会话的游戏哦~"
+        if enabled:
+            self.storage.set_session_enabled(umo, True)
+            return "✅ 本会话游戏已开启,发送 /game 接龙 或 /game 猜谜 开玩!"
+        msgs = self.manager.stop(umo)
+        self.storage.set_session_enabled(umo, False)
+        text = "🛑 本会话游戏已关闭,发送 /game 开启 可恢复。"
+        if msgs and "没有进行中" not in msgs[0]:
+            text += "\n" + "\n".join(msgs)
+        return text
 
     def _cmd_reset(self, event: AstrMessageEvent, umo: str) -> str:
-        is_private = False
-        try:
-            is_private = bool(event.is_private_chat())
-        except Exception:
-            pass
-        role = str(getattr(event, "role", "") or "")
-        if not is_private and role and role not in ("admin", "owner", "superuser"):
+        if not self._is_admin(event):
             return "仅群管理员可以重置积分哦~"
         count = self.storage.reset(umo)
         return f"🧹 已清空本会话 {count} 位玩家的积分,新的征程开始!"
 
-    def _fmt_top(self, umo: str) -> str:
-        ranked = self.storage.top(umo, 10)
+    def _fmt_top(self, umo: str, scope: str = "session") -> str:
+        if scope == "global":
+            ranked = self.storage.global_top(10)
+            title = "🌍 所有会话总排行"
+        elif scope == "week":
+            ranked = self.storage.top(umo, 10, scope="week")
+            title = "📅 本会话本周排行"
+        else:
+            ranked = self.storage.top(umo, 10)
+            title = "🏆 本会话积分排行"
         if not ranked:
+            if scope == "global":
+                return "还没有任何积分记录,先玩一局吧~"
             return "本会话还没有积分记录,先玩一局吧~"
         medal = ["🥇", "🥈", "🥉"]
-        lines = ["🏆 本会话积分排行"]
+        lines = [title]
         for i, info in enumerate(ranked):
             icon = medal[i] if i < 3 else f"{i + 1}."
-            lines.append(f"{icon} {info['name']} —— {info['points']} 分"
-                         f"(谜题✗{info.get('riddles', 0)} 接龙✓{info.get('chains', 0)})")
+            lines.append(
+                f"{icon} {info['name']} —— {info['points']} 分"
+                f"(猜谜✓{info.get('riddles', 0)} 接龙✓{info.get('chains', 0)}"
+                f" 逼停{info.get('chain_wins', 0)} 踩雷{info.get('bombs', 0)})"
+            )
         return "\n".join(lines)
+
+    def _fmt_stat(self, event: AstrMessageEvent, umo: str) -> str:
+        uid, name = self._sender(event)
+        info = self.storage.stats(umo, uid)
+        if not info:
+            return "你还没有战绩,先玩一局吧~"
+        badges = []
+        if info.get("chain_wins", 0) >= 3:
+            badges.append("🛡️ 逼停达人")
+        if info.get("riddles", 0) >= 10:
+            badges.append("🧠 谜语大师")
+        if info.get("chains", 0) >= 20:
+            badges.append("🔗 接龙能手")
+        if info.get("bombs", 0) >= 3:
+            badges.append("💣 排雷反面教材")
+        lines = [
+            f"📊 {info.get('name') or name} 的战绩",
+            f"积分:{info.get('points', 0)}(本周 {info.get('week_points', 0)})",
+            f"猜谜答对:{info.get('riddles', 0)} | "
+            f"接龙成功:{info.get('chains', 0)} 步",
+            f"逼停主持人:{info.get('chain_wins', 0)} 次 | "
+            f"踩雷:{info.get('bombs', 0)} 次",
+        ]
+        if badges:
+            lines.append("称号:" + " ".join(badges))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _is_admin(event: AstrMessageEvent) -> bool:
+        try:
+            if event.is_private_chat():
+                return True
+        except Exception:
+            pass
+        role = str(getattr(event, "role", "") or "")
+        return role in ("admin", "owner", "superuser")
 
     @staticmethod
     def _sender(event: AstrMessageEvent) -> tuple[str, str]:
@@ -260,6 +367,15 @@ class AIGameHostPlugin(Star):
         umo = event.unified_msg_origin
         if not umo or self.manager.get_active(umo) is None:
             return
+        if not self.storage.is_session_enabled(umo):
+            return
+        # 指令消息在唤醒阶段已被剥掉前缀,用解析参数判断更可靠,
+        # 避免把其它插件的四字中文指令当成成语/答案
+        if event.get_extra("handlers_parsed_params", {}):
+            return
+        # 群聊中带唤醒前缀 / @ 的消息按指令处理,不作为游戏输入
+        if getattr(event, "is_at_or_wake_command", False) and not event.is_private_chat():
+            return
         text = str(event.message_str or "").strip()
         if not text or text.startswith(_CMD_PREFIXES):
             return
@@ -274,6 +390,5 @@ class AIGameHostPlugin(Star):
             return
         handled, msgs = await self.manager.route_text(umo, text, uid, name)
         if msgs:
-            for msg in msgs:
-                yield event.plain_result(msg)
+            yield event.plain_result("\n".join(msgs))
             event.stop_event()
