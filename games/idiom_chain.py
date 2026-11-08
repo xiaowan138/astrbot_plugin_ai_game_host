@@ -44,8 +44,9 @@ class IdiomChain(BaseGame):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.current: str | None = None   # 当前待接的成语
-        self.used: set[str] = set()       # 本局已用成语
+        self.used: set[str] = set()       # 本局已用成语(含玩家提交的)
         self.chain_len = 0                # 本局总接龙步数
+        self.hints_used = 0               # 本轮提示次数
         self.player_steps: dict[str, list] = {}  # id -> [name, steps]
 
     @property
@@ -62,6 +63,7 @@ class IdiomChain(BaseGame):
         if not start:
             return ["😅 题库开小差了,稍后再试一次吧!"]
         self._set_current(start)
+        self.hints_used = 0
         lines = [
             "🎮 成语接龙开始!",
             "规则:发送一个四字成语,首字要接上一个成语的尾巴"
@@ -106,6 +108,8 @@ class IdiomChain(BaseGame):
         if not is_idiom:
             return [f"“{word}”好像不是成语{reason}。再想想~"]
 
+        # 玩家提交的词也要记入已用词,避免重复提交或主持人重新选到它
+        self.used.add(word)
         delta, _total = self._award(
             sender_id, sender_name, int(self.cfg(_SCORE_STEP, 2)), "chains"
         )
@@ -146,6 +150,7 @@ class IdiomChain(BaseGame):
             )
         self._set_current(new_start)
         self.chain_len = 0
+        self.hints_used = 0
         self.player_steps.clear()
         return (
             f"😮 你们太强了,我接不上啦!{self._fmt(sender_name, sender_id)} "
@@ -182,7 +187,9 @@ class IdiomChain(BaseGame):
                 ok = bool(data.get("is_idiom"))
                 reason = str(data.get("reason", "")).strip()
                 return ok, (f"({reason})" if reason else "")
-        # 离线且词库未收录:放行并注明未验证,避免误伤生僻成语
+        # 离线且词库未收录:默认放行并注明未验证,避免误伤生僻成语
+        if self.cfg("offline_strict", False):
+            return False, "(离线模式未收录该成语)"
         return True, "(离线模式未验证)"
 
     async def _pick_idiom(self, required_char: str | None,
@@ -213,25 +220,42 @@ class IdiomChain(BaseGame):
     async def hint(self, sender_id: str, sender_name: str) -> list[str]:
         if self.current is None:
             return []
+        if self.busy:
+            return ["⏳ 主持人正在思考,稍等一下再提示~"]
+        try:
+            max_hints = int(self.cfg("max_chain_hints", 3) or 0)
+        except (TypeError, ValueError):
+            max_hints = 3
+        if max_hints > 0 and self.hints_used >= max_hints:
+            return [f"本轮提示次数用完啦(共 {self.hints_used} 次),靠你们自己啦~"]
+        current_word = self.current
+        required = current_word[-1]
         self.touch()
         self.busy = True
         try:
-            suggest = await self._pick_idiom(required_char=self.current[-1])
+            suggest = await self._pick_idiom(required_char=required)
         finally:
             self.busy = False
+        if self.current != current_word:
+            # 提示期间题目已被换掉/收摊,丢弃本次提示
+            return []
         if suggest:
+            self.hints_used += 1
             cost = self._charge_hint(sender_id, sender_name)
             return [
                 f"💡 小声提示:可以用「{suggest}」……不过我只提示,不代打哦~{cost}"
             ]
-        return [f"💡 我也想不到「{self.current[-1]}」开头的了,你们赢了!"]
+        return [f"💡 我也想不到「{required}」开头的了,你们赢了!"]
 
     async def skip(self, sender_id: str, sender_name: str) -> list[str]:
+        if self.busy:
+            return ["⏳ 主持人正在思考,稍等一下再换题~"]
         new_start = await self._pick_idiom(required_char=None)
         if not new_start:
             return ["😅 题库开小差了,稍后再试一次吧!"]
         self._set_current(new_start)
         self.chain_len = 0
+        self.hints_used = 0
         self.player_steps.clear()
         self.touch()
         return [f"🔄 换个开局——「{new_start}」,请接「{new_start[-1]}」!"]

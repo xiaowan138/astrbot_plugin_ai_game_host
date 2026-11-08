@@ -35,11 +35,35 @@
     "type": "bool",
     "default": true
   },
+  "offline_strict": {
+    "description": "离线模式严格校验成语",
+    "hint": "开启后未收录在离线词库的四字词直接判错;关闭则放行并标注“未验证”,避免误伤生僻成语",
+    "type": "bool",
+    "default": false
+  },
+  "max_chain_hints": {
+    "description": "接龙每轮最大提示次数",
+    "hint": "每轮(每次换开局/逼停后)可用的提示次数,0 表示不限",
+    "type": "int",
+    "default": 3
+  },
   "riddle_round_seconds": {
     "description": "猜谜单题时限(秒)",
     "hint": "超时自动公布答案,0 表示不限时",
     "type": "int",
     "default": 600
+  },
+  "riddle_difficulty": {
+    "description": "LLM 出题难度",
+    "hint": "写入出题提示词,例如: 简单 / 中等 / 困难;离线题库不受影响",
+    "type": "string",
+    "default": "简单"
+  },
+  "prefetch_riddle": {
+    "description": "后台预生成下一题",
+    "hint": "提前调用模型生成下一题减少等待;模型调用较贵时可关闭",
+    "type": "bool",
+    "default": true
   },
   "max_llm_judges_per_riddle": {
     "description": "每题最多 LLM 判题次数",
@@ -64,6 +88,12 @@
     "hint": "主持人随机埋雷的范围上限,至少为 2",
     "type": "int",
     "default": 100
+  },
+  "bomb_max_consecutive": {
+    "description": "同一玩家最多连续猜测次数",
+    "hint": "超过后需要换人;0 表示不限制,防止一个人独自猜完整局",
+    "type": "int",
+    "default": 5
   },
   "auto_next_bomb": {
     "description": "数字炸弹爆炸后自动开新局",

@@ -19,12 +19,26 @@ def _week_key() -> str:
     return time.strftime("%Y-%W")
 
 
+def _day_key() -> str:
+    """当前自然日标识。"""
+    return time.strftime("%Y-%m-%d")
+
+
+def _as_int(value, default: int = 0) -> int:
+    """容错地把损坏数据转成 int。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 class Storage:
     def __init__(self, data_dir: Path):
         self.data_dir = data_dir
         self.file_path = data_dir / "scores.json"
         # scores: {umo: {user_id: {"name": str, "points": int, "week": str,
-        #                          "week_points": int, "riddles": int,
+        #                          "week_points": int, "day": str,
+        #                          "day_points": int, "riddles": int,
         #                          "chains": int, "chain_wins": int, "bombs": int}}}
         self.scores: dict[str, dict] = {}
         # 被管理员关闭游戏的会话
@@ -73,13 +87,26 @@ class Storage:
 
     # ---- 积分操作 ----
 
+    def _session(self, umo: str) -> dict:
+        """取会话积分表,并修复被损坏的非 dict 节点。"""
+        session = self.scores.get(umo)
+        if not isinstance(session, dict):
+            session = {}
+            self.scores[umo] = session
+        return session
+
     def _entry(self, umo: str, user_id: str, name: str) -> dict:
-        session = self.scores.setdefault(umo, {})
-        entry = session.setdefault(user_id, {})
+        session = self._session(umo)
+        entry = session.get(user_id)
+        if not isinstance(entry, dict):
+            entry = {}
+            session[user_id] = entry
         entry.setdefault("name", name or f"用户{user_id[-4:]}")
         entry.setdefault("points", 0)
         entry.setdefault("week", _week_key())
         entry.setdefault("week_points", 0)
+        entry.setdefault("day", _day_key())
+        entry.setdefault("day_points", 0)
         entry.setdefault("riddles", 0)      # 猜对谜语数
         entry.setdefault("chains", 0)       # 接龙成功步数
         entry.setdefault("chain_wins", 0)   # 逼停主持人次数
@@ -91,13 +118,18 @@ class Storage:
         """加减积分并累计计数器(如 riddles=1),返回变动后的总分。"""
         entry = self._entry(umo, user_id, name)
         week = _week_key()
+        day = _day_key()
         if entry.get("week") != week:
             entry["week"] = week
             entry["week_points"] = 0
-        entry["points"] = max(0, int(entry.get("points", 0)) + delta)
-        entry["week_points"] = max(0, int(entry.get("week_points", 0)) + delta)
+        if entry.get("day") != day:
+            entry["day"] = day
+            entry["day_points"] = 0
+        entry["points"] = max(0, _as_int(entry.get("points", 0)) + delta)
+        entry["week_points"] = max(0, _as_int(entry.get("week_points", 0)) + delta)
+        entry["day_points"] = max(0, _as_int(entry.get("day_points", 0)) + delta)
         for key, val in counters.items():
-            entry[key] = int(entry.get(key, 0)) + val
+            entry[key] = _as_int(entry.get(key, 0)) + val
         if name:
             entry["name"] = name
         self.save()
@@ -108,14 +140,18 @@ class Storage:
         session = self.scores.get(umo, {})
         if not isinstance(session, dict):
             return 0
-        return int(session.get(user_id, {}).get("points", 0))
+        entry = session.get(user_id, {})
+        if not isinstance(entry, dict):
+            return 0
+        return _as_int(entry.get("points", 0))
 
     def top(self, umo: str, limit: int = 10, scope: str = "total") -> list[dict]:
-        """本会话排行,scope="week" 时按本周积分排序。"""
+        """本会话排行,scope 支持 total/week/day。"""
         session = self.scores.get(umo, {})
         if not isinstance(session, dict):
             return []
         week = _week_key()
+        day = _day_key()
         ranked: list[tuple[int, str, dict]] = []
         for uid, info in session.items():
             if not isinstance(info, dict):
@@ -123,9 +159,13 @@ class Storage:
             if scope == "week":
                 if info.get("week") != week:
                     continue
-                score = int(info.get("week_points", 0))
+                score = _as_int(info.get("week_points", 0))
+            elif scope == "day":
+                if info.get("day") != day:
+                    continue
+                score = _as_int(info.get("day_points", 0))
             else:
-                score = int(info.get("points", 0))
+                score = _as_int(info.get("points", 0))
             if score > 0:
                 ranked.append((score, uid, info))
         ranked.sort(key=lambda item: item[0], reverse=True)
@@ -146,7 +186,7 @@ class Storage:
             for uid, info in session.items():
                 if not isinstance(info, dict):
                     continue
-                points = int(info.get("points", 0))
+                points = _as_int(info.get("points", 0))
                 if points <= 0:
                     continue
                 item = merged.setdefault(
@@ -163,26 +203,37 @@ class Storage:
                 )
                 item["points"] += points
                 for key in ("riddles", "chains", "chain_wins", "bombs"):
-                    item[key] += int(info.get(key, 0))
+                    item[key] += _as_int(info.get(key, 0))
                 if info.get("name"):
                     item["name"] = info["name"]
         ranked = sorted(merged.values(), key=lambda x: x["points"], reverse=True)
         return ranked[:limit]
 
     def stats(self, umo: str, user_id: str) -> dict:
-        """某玩家在当前会话的战绩,week_points 按当前周实时判断。"""
-        info = self.scores.get(umo, {}).get(user_id)
+        """某玩家在当前会话的战绩,week/day_points 按当前时间实时判断。"""
+        session = self.scores.get(umo, {})
+        if not isinstance(session, dict):
+            return {}
+        info = session.get(user_id)
         if not isinstance(info, dict):
             return {}
         data = dict(info)
         data["week_points"] = (
-            int(info.get("week_points", 0)) if info.get("week") == _week_key() else 0
+            _as_int(info.get("week_points", 0))
+            if info.get("week") == _week_key()
+            else 0
+        )
+        data["day_points"] = (
+            _as_int(info.get("day_points", 0))
+            if info.get("day") == _day_key()
+            else 0
         )
         return data
 
     def reset(self, umo: str) -> int:
         """清空本会话积分,返回清除的人数。"""
-        count = len(self.scores.get(umo, {}))
+        session = self.scores.get(umo, {})
+        count = len(session) if isinstance(session, dict) else 0
         self.scores.pop(umo, None)
         self.save()
         return count

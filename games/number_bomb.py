@@ -23,6 +23,7 @@ class NumberBomb(BaseGame):
         self.target = random.randint(self.lo, self.hi)
         self.guess_count = 0
         self.last_guesser: tuple[str, str] | None = None  # (id, name)
+        self.consecutive_guesses = 0
         self.exploded = False
 
     @property
@@ -45,15 +46,23 @@ class NumberBomb(BaseGame):
         self.target = random.randint(self.lo, self.hi)
         self.guess_count = 0
         self.last_guesser = None
+        self.consecutive_guesses = 0
         self.touch()
 
     async def start(self, arg: str) -> list[str]:
         arg = normalize_text(arg)
-        if arg.isdigit() and 10 <= int(arg) <= 100000:
-            self.max_hi = int(arg)
+        note = ""
+        if arg:
+            if arg.isdigit() and 10 <= int(arg) <= 100000:
+                self.max_hi = int(arg)
+            else:
+                note = (
+                    f"范围「{arg}」不合法(需 10~100000),"
+                    f"已使用默认 1~{self.max_hi}。\n"
+                )
         self._reset_round()
         return [
-            f"💣 数字炸弹开始!我心里埋了一颗雷(1~{self.hi} 之间)。",
+            note + f"💣 数字炸弹开始!我心里埋了一颗雷(1~{self.hi} 之间)。",
             "轮流发数字猜,范围会越来越小,猜中雷的人当场爆炸并扣分!",
             f"当前范围:[{self.lo}, {self.hi}],请开始你的表演~",
         ]
@@ -67,8 +76,26 @@ class NumberBomb(BaseGame):
         self.touch()
         if num < self.lo or num > self.hi:
             return [f"{num} 不在范围里,请在 [{self.lo}, {self.hi}] 之间猜~"]
-        self.guess_count += 1
+        try:
+            limit = int(self.cfg("bomb_max_consecutive", 5) or 0)
+        except (TypeError, ValueError):
+            limit = 5
+        if (
+            limit > 0
+            and self.last_guesser is not None
+            and self.last_guesser[0] == sender_id
+            and self.consecutive_guesses >= limit
+        ):
+            return [
+                f"⏸️ {self._fmt(sender_name, sender_id)} 已经连续猜了 "
+                f"{limit} 次,换个人来吧~"
+            ]
+        if self.last_guesser is not None and self.last_guesser[0] == sender_id:
+            self.consecutive_guesses += 1
+        else:
+            self.consecutive_guesses = 1
         self.last_guesser = (sender_id, sender_name)
+        self.guess_count += 1
         if num == self.target:
             penalty = int(self.cfg("points_bomb_penalty", 5))
             total = self.storage.add_points(

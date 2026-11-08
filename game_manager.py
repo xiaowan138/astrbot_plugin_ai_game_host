@@ -27,6 +27,8 @@ class GameManager:
         self.llm = llm
         # {unified_msg_origin: 游戏实例},每会话同时只允许一个游戏
         self.games: dict[str, BaseGame] = {}
+        # 正在开局(等待 LLM 出题)的会话,防止并发开局创建两个实例
+        self._starting: set[str] = set()
 
     def get_active(self, umo: str) -> BaseGame | None:
         return self.games.get(umo)
@@ -46,9 +48,15 @@ class GameManager:
                 f"当前会话已有进行中的「{existing.type_name}」。",
                 "可先发送 /game 停 结束它,或发送 /game 状态 查看进度。",
             ]
-        game = game_cls(self, umo)
-        msgs = await game.start(arg)
-        self.games[umo] = game
+        if umo in self._starting:
+            return False, ["🎬 正在开局,请稍候再试~"]
+        self._starting.add(umo)
+        try:
+            game = game_cls(self, umo)
+            msgs = await game.start(arg)
+            self.games[umo] = game
+        finally:
+            self._starting.discard(umo)
         return True, msgs
 
     def stop(self, umo: str) -> list[str]:

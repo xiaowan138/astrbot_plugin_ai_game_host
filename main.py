@@ -36,8 +36,9 @@ HELP_TEXT = """🎮 AI 游戏主持人 指令:
 /game 答案 - 认输看答案
 /game 下一题 - 跳过当前题/换开局
 /game 状态 - 查看当前游戏进度
-/game 统计 - 查看自己的战绩与称号
+/game 统计 [@某人/用户ID] - 查看自己或他人的战绩与称号
 /game 排行 - 本会话积分排行
+/game 日榜 - 本会话今日排行
 /game 周榜 - 本会话本周排行
 /game 总榜 - 所有会话总排行
 /game 开启 / 关闭 - 管理员开关本会话游戏
@@ -53,6 +54,7 @@ _ANSWER_KEYS = {"答案", "answer"}
 _NEXT_KEYS = {"下一题", "next", "跳过", "skip"}
 _STATUS_KEYS = {"状态", "status"}
 _TOP_KEYS = {"排行", "排名", "top", "rank", "积分"}
+_DAY_KEYS = {"日榜", "今日", "daily"}
 _WEEK_KEYS = {"周榜", "周排名", "weekly"}
 _GLOBAL_KEYS = {"总榜", "总排行", "全服", "global"}
 _STAT_KEYS = {"统计", "战绩", "stats", "me", "我的"}
@@ -68,7 +70,7 @@ _CMD_PREFIXES = ("/", "／", "#", "!", "！", "\\", "$")
     "astrbot_plugin_ai_game_host",
     "xiaowan138",
     "AI 游戏主持人:成语接龙/猜谜/数字炸弹,LLM 出题判题计分,离线题库兜底",
-    "v0.2.0",
+    "v0.3.0",
     "https://github.com/xiaowan138/astrbot_plugin_ai_game_host",
 )
 class AIGameHostPlugin(Star):
@@ -116,7 +118,7 @@ class AIGameHostPlugin(Star):
         """后台循环:推送游戏超时消息。"""
         while True:
             try:
-                await asyncio.sleep(20)
+                await asyncio.sleep(5)
                 for umo, msgs in await self.manager.check_timeouts():
                     if not msgs:
                         continue
@@ -194,6 +196,9 @@ class AIGameHostPlugin(Star):
         if sub_l in _TOP_KEYS:
             yield event.plain_result(self._fmt_top(umo))
             return
+        if sub_l in _DAY_KEYS:
+            yield event.plain_result(self._fmt_top(umo, "day"))
+            return
         if sub_l in _WEEK_KEYS:
             yield event.plain_result(self._fmt_top(umo, "week"))
             return
@@ -201,7 +206,7 @@ class AIGameHostPlugin(Star):
             yield event.plain_result(self._fmt_top(umo, "global"))
             return
         if sub_l in _STAT_KEYS:
-            yield event.plain_result(self._fmt_stat(event, umo))
+            yield event.plain_result(self._fmt_stat(event, umo, arg))
             return
         if sub_l in _RESET_KEYS:
             yield event.plain_result(self._cmd_reset(event, umo))
@@ -286,6 +291,9 @@ class AIGameHostPlugin(Star):
         if scope == "global":
             ranked = self.storage.global_top(10)
             title = "🌍 所有会话总排行"
+        elif scope == "day":
+            ranked = self.storage.top(umo, 10, scope="day")
+            title = "📆 本会话今日排行"
         elif scope == "week":
             ranked = self.storage.top(umo, 10, scope="week")
             title = "📅 本会话本周排行"
@@ -295,23 +303,34 @@ class AIGameHostPlugin(Star):
         if not ranked:
             if scope == "global":
                 return "还没有任何积分记录,先玩一局吧~"
+            if scope == "day":
+                return "本会话今天还没有积分记录,先玩一局吧~"
             return "本会话还没有积分记录,先玩一局吧~"
         medal = ["🥇", "🥈", "🥉"]
         lines = [title]
         for i, info in enumerate(ranked):
             icon = medal[i] if i < 3 else f"{i + 1}."
+            name = info.get("name") or f"用户{str(info.get('user_id', ''))[-4:]}"
             lines.append(
-                f"{icon} {info['name']} —— {info['points']} 分"
+                f"{icon} {name} —— {info.get('points', 0)} 分"
                 f"(猜谜✓{info.get('riddles', 0)} 接龙✓{info.get('chains', 0)}"
                 f" 逼停{info.get('chain_wins', 0)} 踩雷{info.get('bombs', 0)})"
             )
         return "\n".join(lines)
 
-    def _fmt_stat(self, event: AstrMessageEvent, umo: str) -> str:
-        uid, name = self._sender(event)
+    def _fmt_stat(self, event: AstrMessageEvent, umo: str, arg: str = "") -> str:
+        uid, sender_name = self._sender(event)
+        target = self._target_uid(event, arg)
+        if target:
+            uid = target
         info = self.storage.stats(umo, uid)
         if not info:
+            if target:
+                return "没有找到该玩家的战绩,可能还没玩过~"
             return "你还没有战绩,先玩一局吧~"
+        name = info.get("name") or (
+            sender_name if not target else f"用户{uid[-4:]}"
+        )
         badges = []
         if info.get("chain_wins", 0) >= 3:
             badges.append("🛡️ 逼停达人")
@@ -322,8 +341,9 @@ class AIGameHostPlugin(Star):
         if info.get("bombs", 0) >= 3:
             badges.append("💣 排雷反面教材")
         lines = [
-            f"📊 {info.get('name') or name} 的战绩",
-            f"积分:{info.get('points', 0)}(本周 {info.get('week_points', 0)})",
+            f"📊 {name} 的战绩",
+            f"积分:{info.get('points', 0)}"
+            f"(今日 {info.get('day_points', 0)} / 本周 {info.get('week_points', 0)})",
             f"猜谜答对:{info.get('riddles', 0)} | "
             f"接龙成功:{info.get('chains', 0)} 步",
             f"逼停主持人:{info.get('chain_wins', 0)} 次 | "
@@ -334,6 +354,28 @@ class AIGameHostPlugin(Star):
         return "\n".join(lines)
 
     @staticmethod
+    def _target_uid(event: AstrMessageEvent, arg: str) -> str | None:
+        """解析 /game 统计 的目标用户:纯数字 ID 或消息里的 At 段。"""
+        arg = arg.strip()
+        if arg.isdigit():
+            return arg
+        try:
+            from astrbot.api.message_components import At
+
+            self_id = str(event.get_self_id() or "")
+            for seg in event.get_messages():
+                qq = str(getattr(seg, "qq", "") or "")
+                if (
+                    isinstance(seg, At)
+                    and qq
+                    and qq not in ("all", "0", self_id)
+                ):
+                    return qq
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
     def _is_admin(event: AstrMessageEvent) -> bool:
         try:
             if event.is_private_chat():
@@ -341,7 +383,24 @@ class AIGameHostPlugin(Star):
         except Exception:
             pass
         role = str(getattr(event, "role", "") or "")
-        return role in ("admin", "owner", "superuser")
+        if role in ("admin", "owner", "superuser"):
+            return True
+        # 平台原生角色:QQ 群主/管理员不一定在 AstrBot admins_id 里
+        try:
+            raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+            if isinstance(raw, dict):
+                sender = raw.get("sender")
+            else:
+                sender = getattr(raw, "sender", None) if raw is not None else None
+            if isinstance(sender, dict):
+                sender_role = str(sender.get("role", "") or "")
+            else:
+                sender_role = str(getattr(sender, "role", "") or "")
+            if sender_role in ("admin", "owner"):
+                return True
+        except Exception:
+            pass
+        return False
 
     @staticmethod
     def _sender(event: AstrMessageEvent) -> tuple[str, str]:
